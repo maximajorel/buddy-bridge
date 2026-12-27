@@ -6,6 +6,7 @@ cada 3 segundos, así que si el evento no tiene reserva propia, la cara muestra
 parpadeo y nunca el aviso.
 """
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -48,6 +49,17 @@ class CalendarLaneTest(unittest.TestCase):
         # `elapsed` es el tiempo RESTANTE: así lo lee la escalera del firmware.
         self.assertAlmostEqual(snap["elapsed"], 300.0, places=1)
         self.assertEqual(snap["led"], [170, 80, 255])
+
+    def test_snapshot_con_evento_es_serializable_a_json(self):
+        # Regresión: `calendar_event` es un objeto Event y viajaba en el dict
+        # de /state; con un evento en la ventana, json.dumps tiraba TypeError
+        # y cada GET /state devolvía 500 (la placa no veía nada).
+        now = 1_000_000.0
+        with mock.patch("time.time", return_value=now):
+            self.service._apply_calendar(Event("Dentista", now + 300), now)
+            snap = self.face.snapshot()
+        self.assertNotIn("calendar_event", snap)
+        self.assertEqual(json.loads(json.dumps(snap))["state"], "upcoming")
 
     def test_el_poll_no_pisa_un_evento_vigente(self):
         now = 1_000_000.0

@@ -358,4 +358,5 @@ class Face:
         snap["sleep_hint"] = round(max(0.0, now - idle_since), 1)
         snap["ev_seq"] = self.events.seq
         snap.pop("last_busy", None)
+        snap.pop("calendar_event", None)  # objeto Event: interno, no serializable a JSON
         return snap
