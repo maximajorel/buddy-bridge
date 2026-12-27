@@ -29,7 +29,10 @@ En orden de prioridad:
    de Hermes cuando una sesión pide aprobación, clave, clarify o elicitation. Es
    de vida corta (`BUDDY_SIGNAL_TTL`, 90 s) y sólo viaja tipo + plataforma + id:
    nunca el prompt. Le gana a `state.db` y al calendario, pero no al run propio.
-   Se refresca con el mismo `request_id` (no duplica) y vence sola.
+   Se refresca con el mismo `request_id` (no duplica) y vence sola. Mientras la
+   espera siga abierta el plugin re-postea el `request` cada
+   `BUDDY_SIGNAL_REFRESH` (30 s) desde un único hilo supervisor; con el gateway
+   caído el refresco se corta y el TTL limpia solo.
 3. **`state.db`** de Hermes, en solo lectura. Es la fuente más honesta para todo
    lo demás: cubre Desktop, Telegram, cron y api_server del perfil default sin
    acoplarse a ningún evento.
