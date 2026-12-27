@@ -34,6 +34,7 @@ class BridgeService:
             EventLog(config.events_buffer),
             done_ttl=config.done_ttl,
             sleep_hint_since=config.sleep_hint_since,
+            signal_ttl=config.signal_ttl,
         )
         self.hermes = hermes or HermesClient(config.hermes_url, config.hermes_key)
         self.state_db = state_db or StateDb(
@@ -59,8 +60,12 @@ class BridgeService:
             tool_name, desc = db.tool_name, db.description or ""
         self.face.set_active((1 if active else 0) if db.active is not None else runs)
 
-        # Un run propio manda: el poll no pisa su cara ni sus eventos.
-        if self.face.own_run() or self.face.done_is_fresh():
+        # Un run propio manda: el poll no pisa su cara ni sus eventos. La señal
+        # humana va justo después (es gente esperando), antes del tilde y del
+        # calendario. El corte se hace acá y además cada set_state de abajo va
+        # con `unless_signal=True`: entre este if y el set_state hay I/O, y en
+        # esa ventana puede entrar un POST /signal.
+        if self.face.own_run() or self.face.signal_active() or self.face.done_is_fresh():
             return
         # El calendario va después del run propio (si le estás hablando, la placa
         # te contesta a vos, no al reloj) y antes que la actividad: un evento
@@ -70,13 +75,13 @@ class BridgeService:
             return
         if active:
             if tool_name:
-                self.face.set_state("tool", tool_label(tool_name))
+                self.face.set_state("tool", tool_label(tool_name), unless_signal=True)
             else:
-                self.face.set_state("thinking", label_for_desc(desc))
+                self.face.set_state("thinking", label_for_desc(desc), unless_signal=True)
         elif self.face.state() in BUSY_STATES:
-            self.face.set_state("idle", IDLE_LABEL)
+            self.face.set_state("idle", IDLE_LABEL, unless_signal=True)
         elif self.face.done_expired():
-            self.face.set_state("idle", IDLE_LABEL)
+            self.face.set_state("idle", IDLE_LABEL, unless_signal=True)
         # Acá NO hay transición a `bored`: dormirse es del firmware (docs/buddy-08).
 
     # ---------------------------------------------------------------- calendario
@@ -175,6 +180,15 @@ class BridgeService:
     def stop(self) -> None:
         self._stop.set()
         self._cal_stop.set()
+
+    # ------------------------------------------------------------------- señal
+    def signal_request(self, request_id: str, kind: str = "", platform: str = "") -> int:
+        """Avisa que una sesión de Hermes espera a una persona. Devuelve cuántas hay."""
+        return self.face.set_signal(request_id, kind, platform)
+
+    def signal_resolved(self, request_id: str) -> bool:
+        """La espera terminó (o venció): saca la señal. False si el id no estaba."""
+        return self.face.clear_signal(request_id)
 
     # ------------------------------------------------------------------- run propio
     def ask(self, prompt: str, button: str | None = None) -> dict:

@@ -6,6 +6,7 @@
     GET  /calendar    -> estado del calendario + redirect del OAuth
     GET  /calendar/oauth/callback -> redirect público de Google
     POST /buddy/ask   -> crea un run; pide el token de ask, no el de lectura
+    POST /signal      -> avisa una espera humana (plugin buddy-signal); token `signal`
     POST /calendar/oauth/start  -> arranca el OAuth de Google (token `ask`)
 
 La auth vive acá, en el transporte, y no dentro de cada handler: el día que se
@@ -56,10 +57,12 @@ class OAuthExchangeError(Exception):
 class AuthGuard:
     """Tokens por permiso y bloqueo temporal por IP tras varios fallos."""
 
-    def __init__(self, read_token: str, ask_token: str, limit: int = AUTH_FAIL_LIMIT,
+    def __init__(self, read_token: str, ask_token: str, signal_token: str = "",
+                 limit: int = AUTH_FAIL_LIMIT,
                  cooldown: float = AUTH_COOLDOWN_SECONDS, clock=time.time):
         self.read_token = read_token or ""
         self.ask_token = ask_token or ""
+        self.signal_token = signal_token or ""
         self.limit = limit
         self.cooldown = cooldown
         self.clock = clock
@@ -83,14 +86,27 @@ class AuthGuard:
             diff |= ord(a) ^ ord(b)
         return diff == 0
 
-    def allows(self, headers, need_ask: bool = False) -> bool:
-        """Sin token configurado no hay auth (uso local); si no, solo ese permiso."""
-        if need_ask:
-            # `ask` exige su propio token: que falte uno de lectura no lo habilita.
-            return bool(self.ask_token) and self._match(self._sent_token(headers), self.ask_token)
-        if not self.read_token:
+    def allows(self, headers, need_ask: bool = False, need: str | None = None) -> bool:
+        """Token por permiso: `read` | `ask` | `signal`.
+
+        `read` sin token configurado queda abierto (uso local); `ask` y `signal`
+        NO: cada uno exige el suyo y su ausencia es 403 en el handler, porque un
+        permiso de escritura abierto en LAN no es "uso local", es un agujero.
+        `need_ask` queda como alias de `need="ask"` para los call sites viejos.
+        """
+        perm = need or ("ask" if need_ask else "read")
+        if perm == "ask":
+            token = self.ask_token
+        elif perm == "signal":
+            token = self.signal_token
+        elif perm == "read":
+            token = self.read_token
+        else:
+            return False  # permiso desconocido: cerrado por defecto
+        sent = self._sent_token(headers)
+        if perm == "read" and not token:
             return True
-        return self._match(self._sent_token(headers), self.read_token)
+        return bool(token) and self._match(sent, token)
 
     # --------------------------------------------------------------- bloqueo
     def blocked(self, ip: str) -> bool:
@@ -215,7 +231,7 @@ def make_handler(service: BridgeService, config: Config):
     # Se rearma con CADA server: cachear el guard en el service dejaba pegados los
     # tokens viejos, y tras un cambio de `.env` el bridge seguía pidiendo los de
     # antes hasta reiniciarse.
-    guard = service.auth_guard = AuthGuard(config.buddy_token, config.ask_token)
+    guard = service.auth_guard = AuthGuard(config.buddy_token, config.ask_token, config.signal_token)
     states = service.oauth_states = OAuthStateStore()
 
     class Handler(BaseHTTPRequestHandler):
@@ -241,13 +257,13 @@ def make_handler(service: BridgeService, config: Config):
         def _deny(self, code: int, error: str):
             self._send(code, {"error": error})
 
-        def _guard(self, need_ask: bool = False) -> bool:
+        def _guard(self, need_ask: bool = False, need: str | None = None) -> bool:
             """Devuelve True si hay que cortar la respuesta acá."""
             ip = self._ip()
             if guard.blocked(ip):
                 self._deny(429, "too many auth failures")
                 return True
-            if guard.allows(self.headers, need_ask=need_ask):
+            if guard.allows(self.headers, need_ask=need_ask, need=need):
                 guard.note_success(ip)
                 return False
             guard.note_failure(ip)
@@ -333,6 +349,8 @@ def make_handler(service: BridgeService, config: Config):
                 return self._save_calendar()
             if path == "/calendar/oauth/start":
                 return self._oauth_start()
+            if path == "/signal":
+                return self._signal()
             if path != "/buddy/ask":
                 return self._deny(404, "not found")
             if not config.ask_enabled:
@@ -365,6 +383,49 @@ def make_handler(service: BridgeService, config: Config):
                 return self._send(502, {"error": "hermes", "detail": str(exc)[:300]})
             except Exception as exc:  # noqa: BLE001 - el contrato es siempre JSON
                 return self._send(502, {"error": str(exc)})
+
+        # ------------------------------------------------------------ señal
+        def _signal(self):
+            """POST /signal: espera humana (plugin buddy-signal).
+
+            Contrato mínimo: {event: request|resolved, request_id, kind?, platform?}.
+            Nada de prompt ni parámetros: eso no viaja y el handler ni lo mira.
+            La respuesta siempre es 200 con `active` (cuántas esperas vigentes):
+            un `resolved` de un id que el bridge ya no conoce (reinicio) se ignora
+            en silencio — un 404 haría que el plugin llene el log de errores.
+            """
+            if not config.signal_enabled:
+                return self._deny(403, "signal disabled (BUDDY_SIGNAL_TOKEN not set)")
+            if self._guard(need="signal"):
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                return self._deny(400, "invalid content-length")
+            if length < 0 or length > MAX_BODY:
+                return self._deny(413, "body too large")
+            try:
+                body = json.loads(self.rfile.read(length) or b"{}")
+            except (ValueError, json.JSONDecodeError):
+                return self._deny(400, "invalid json")
+            if not isinstance(body, dict):
+                return self._deny(400, "body must be an object")
+            event = body.get("event")
+            if event not in ("request", "resolved"):
+                return self._deny(400, "event must be request|resolved")
+            request_id = body.get("request_id")
+            if not isinstance(request_id, str) or not (1 <= len(request_id.strip()) <= 128):
+                return self._deny(400, "request_id required (string 1..128)")
+            request_id = request_id.strip()
+            if event == "request":
+                # kind/platform se normalizan acá: minúsculas y con techo, para
+                # que un plugin roto no meta un texto arbitrario en la cara.
+                kind = str(body.get("kind") or "")[:24].lower()
+                platform = str(body.get("platform") or "")[:16].lower()
+                active = service.signal_request(request_id, kind, platform)
+                return self._send(200, {"ok": True, "active": active})
+            service.signal_resolved(request_id)
+            return self._send(200, {"ok": True, "active": service.face.signal_count()})
 
         # ---------------------------------------------------------- OAuth Google
         def _oauth_start(self):

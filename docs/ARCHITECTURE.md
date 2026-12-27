@@ -25,10 +25,15 @@ En orden de prioridad:
 
 1. **Run propio** (`POST /buddy/ask`): mientras el bridge siga el SSE de un run
    que él creó, la cara la manda ese stream. Nadie más la pisa.
-2. **`state.db`** de Hermes, en solo lectura. Es la fuente más honesta para todo
+2. **Señal de espera humana** (`POST /signal`): la manda el plugin `buddy-signal`
+   de Hermes cuando una sesión pide aprobación, clave, clarify o elicitation. Es
+   de vida corta (`BUDDY_SIGNAL_TTL`, 90 s) y sólo viaja tipo + plataforma + id:
+   nunca el prompt. Le gana a `state.db` y al calendario, pero no al run propio.
+   Se refresca con el mismo `request_id` (no duplica) y vence sola.
+3. **`state.db`** de Hermes, en solo lectura. Es la fuente más honesta para todo
    lo demás: cubre Desktop, Telegram, cron y api_server del perfil default sin
    acoplarse a ningún evento.
-3. **Health del API server** (`/health/detailed`): respaldo cuando la DB no se
+4. **Health del API server** (`/health/detailed`): respaldo cuando la DB no se
    puede leer (archivo ausente, lock, esquema nuevo). Ahí se sabe si hay runs,
    pero no cuáles ni con qué tool.
 
@@ -93,13 +98,15 @@ en el primer error y no dice cuáles eran los otros.
 
 ## Auth
 
-Dos tokens, dos permisos:
+Tres tokens, tres permisos:
 
 - `BUDDY_TOKEN` — lectura (`/state`, `/events`). Vacío = sin auth, aceptable sólo
   en LAN.
 - `BUDDY_ASK_TOKEN` — escritura (`/buddy/ask`). Vacío = ask deshabilitado (403).
   Nunca se abre por no tener token de lectura: poder mirar la cara no es poder
   mandar prompts al agente.
+- `BUDDY_SIGNAL_TOKEN` — sólo `POST /signal`. Vacío = señal deshabilitada (403).
+  Ningún token sirve para un permiso que no es el suyo.
 
 Se aceptan `Authorization: Bearer <t>` o `X-Buddy-Token: <t>`. Tras 5 fallos
 desde la misma IP, esa IP recibe 429 durante `AUTH_COOLDOWN_SECONDS` (60 s). Un
@@ -116,6 +123,7 @@ GET  /health                      200 {"status":"ok","service":"hermes-buddy-bri
 GET  /state                       200 {state,label,phase,led,elapsed,active,run_id,ts,since,sleep_hint,ev_seq}
 GET  /events?since=N&wait=T       200 [{seq,event,...}]   (o un único {event:"resync"})
 POST /buddy/ask                   202 {run_id,status} | 400 | 401 | 403 | 413 | 502
+POST /signal                      200 {ok,active} | 400 | 401 | 403 | 413
 ```
 
 `phase` y `led` vienen pre-digeridos: agregar una emoción o cambiar un color se

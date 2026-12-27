@@ -8,9 +8,8 @@ Type=simple
 # La config se lee del .env del repo (o de HERMES_BUDDY_ENV_FILE si está seteada).
 # No se usa EnvironmentFile= porque el parser del bridge valida y reporta todo
 # junto; systemd cortaría el arranque en el primer error sin explicar los demás.
-WorkingDirectory=/opt/buddy
+WorkingDirectory=/root/workspace/buddy-bridge/bridge
 Environment=PYTHONUNBUFFERED=1
-Environment=HERMES_BUDDY_ENV_FILE=/opt/buddy/.env
 ExecStart=/usr/bin/python3 -m buddy_bridge
 Restart=always
 RestartSec=5

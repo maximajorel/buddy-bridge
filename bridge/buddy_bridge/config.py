@@ -107,6 +107,12 @@ class Config:
     # vacío = /buddy/ask deshabilitado (el de solo lectura no alcanza para eso).
     ask_token: str = ""
 
+    # Token y TTL de la señal "te necesita" (POST /signal del plugin buddy-signal).
+    # Vacío = /signal responde 403: el bridge sigue siendo el de siempre.
+    signal_token: str = ""
+    signal_ttl: float = 90.0
+    signal_refresh: float = 30.0
+
     # URL pública del bridge, sin barra final. Se usa para armar el redirect_uri
     # del OAuth de Google; vacía = el dominio de producción.
     public_url: str = ""
@@ -165,6 +171,20 @@ class Config:
             # permiso repartido. Si querés ask, va un token distinto.
             errors.append("BUDDY_ASK_TOKEN no puede ser igual a BUDDY_TOKEN")
 
+        # La señal es un tercer permiso: su token no puede ser ninguno de los
+        # otros dos (si no, el plugin podría leer la cara o pedir runs).
+        signal_token = (get("BUDDY_SIGNAL_TOKEN") or "").strip()
+        if signal_token and signal_token in (read_token, ask_token):
+            errors.append("BUDDY_SIGNAL_TOKEN no puede ser igual a BUDDY_TOKEN ni a BUDDY_ASK_TOKEN")
+        signal_ttl = number("BUDDY_SIGNAL_TTL", 90.0, float)
+        if signal_ttl < 10:
+            errors.append(f"BUDDY_SIGNAL_TTL={signal_ttl} es muy corto (mínimo 10 s)")
+        signal_refresh = number("BUDDY_SIGNAL_REFRESH", 30.0, float)
+        # Si el refresco no es bastante más corto que el TTL, la señal se vence
+        # entre latidos y la cara parpadea entre waiting e idle sin motivo.
+        if signal_refresh <= 0 or signal_refresh >= signal_ttl:
+            errors.append(f"BUDDY_SIGNAL_REFRESH={signal_refresh} debe ser > 0 y menor que BUDDY_SIGNAL_TTL={signal_ttl}")
+
         public_url = (get("BUDDY_PUBLIC_URL") or "").strip().rstrip("/")
         if public_url and not public_url.startswith(("http://", "https://")):
             errors.append(f"BUDDY_PUBLIC_URL={public_url!r} debe empezar con http:// o https://")
@@ -192,6 +212,9 @@ class Config:
             hermes_key=(get("API_SERVER_KEY") or "").strip(),
             buddy_token=read_token,
             ask_token=ask_token,
+            signal_token=signal_token,
+            signal_ttl=signal_ttl,
+            signal_refresh=signal_refresh,
             public_url=public_url,
             buddy_session=(get("BUDDY_SESSION") or "esp32-buddy").strip(),
             bind=(get("BUDDY_BIND") or "0.0.0.0").strip(),
@@ -223,6 +246,11 @@ class Config:
         return bool(self.ask_token)
 
     @property
+    def signal_enabled(self) -> bool:
+        """Sin token propio la señal no existe: /signal responde 403, como ask."""
+        return bool(self.signal_token)
+
+    @property
     def calendar_enabled(self) -> bool:
         """Las tres credenciales o ninguna: media credencial es una licencia para fallar."""
         return bool(self.calendar_client_id and self.calendar_client_secret
@@ -248,6 +276,7 @@ class Config:
             "api_server_key": mask(self.hermes_key),
             "buddy_token": mask(self.buddy_token),
             "buddy_ask_token": mask(self.ask_token),
+            "buddy_signal_token": mask(self.signal_token),
             "public_url": self.public_url or "<default>",
             "buddy_session": self.buddy_session,
             "bind": self.bind,

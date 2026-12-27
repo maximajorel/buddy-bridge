@@ -93,5 +93,104 @@ class FaceTest(unittest.TestCase):
         self.assertGreaterEqual(hint, 0.0)
 
 
+class SignalCarrilTest(unittest.TestCase):
+    """Carril `signal`: entrada emite, refresco no duplica, manda el más viejo."""
+
+    def setUp(self):
+        self.log = EventLog(32)
+        self.face = Face(self.log, done_ttl=8.0, signal_ttl=90.0)
+
+    def test_set_signal_muestra_waiting_y_emite(self):
+        self.face.set_signal("r1", "approval", "telegram")
+        snap = self.face.snapshot()
+        self.assertEqual(snap["state"], "waiting")
+        self.assertEqual(snap["label"], "te necesita por Telegram")
+        self.assertEqual(snap["phase"], "ask")
+        self.assertEqual(snap["led"], [255, 40, 40])
+        events = self.log.pending(0)
+        self.assertEqual(events[-1]["event"], "state")
+        self.assertEqual(events[-1]["state"], "waiting")
+
+    def test_refresco_del_mismo_id_no_duplica(self):
+        self.face.set_signal("r1", "approval", "telegram")
+        self.assertEqual(self.face.set_signal("r1", "approval", "telegram"), 1)
+        self.assertEqual(self.face.signal_count(), 1)
+        self.assertEqual(len(self.log.pending(0)), 1)  # no volvió a emitir
+
+    def test_dos_ids_manda_el_mas_viejo_con_contador(self):
+        self.face.set_signal("r1", "approval", "telegram")
+        self.assertEqual(self.face.set_signal("r2", "clarify", "desktop"), 2)
+        snap = self.face.snapshot()
+        self.assertEqual(snap["label"], "te necesita por Telegram ×2")
+        self.assertEqual(snap["state"], "waiting")
+        # el segundo emitió `label`, no un `state` nuevo
+        events = self.log.pending(0)
+        self.assertEqual(events[-1]["event"], "label")
+
+    def test_clear_del_ultimo_vuelve_a_idle(self):
+        self.face.set_signal("r1", "approval")
+        self.assertTrue(self.face.clear_signal("r1"))
+        snap = self.face.snapshot()
+        self.assertEqual(snap["state"], "idle")
+        self.assertEqual(snap["label"], IDLE_LABEL)
+        self.assertEqual(self.face.signal_count(), 0)
+
+    def test_clear_de_uno_de_dos_recalcula_el_contador(self):
+        self.face.set_signal("r1", "approval")
+        self.face.set_signal("r2", "clarify")
+        self.assertTrue(self.face.clear_signal("r2"))
+        snap = self.face.snapshot()
+        self.assertEqual(snap["state"], "waiting")
+        self.assertEqual(snap["label"], "te necesita")
+        self.assertEqual(self.face.signal_count(), 1)
+
+    def test_clear_desconocido_no_emite(self):
+        self.assertFalse(self.face.clear_signal("no-existe"))
+        self.assertEqual(self.log.pending(0), [])
+        self.assertEqual(self.face.snapshot()["state"], "idle")
+
+    def test_ttl_vencen_solas(self):
+        import time
+        now = time.time()
+        self.face.set_signal("r1", "approval", now=now)
+        self.assertTrue(self.face.signal_active(now=now + 89))
+        self.assertFalse(self.face.signal_active(now=now + 91))
+        self.assertEqual(self.face.signal_count(now=now + 91), 0)
+
+    def test_guard_unless_signal_no_pisa_la_senal(self):
+        self.face.set_signal("r1", "approval")
+        # El poll intenta mandar su cara; la señal manda.
+        self.assertFalse(self.face.set_state("thinking", "pensando", unless_signal=True))
+        self.assertEqual(self.face.snapshot()["state"], "waiting")
+        self.assertEqual(self.face.snapshot()["label"], "te necesita")
+
+    def test_guard_unless_signal_sin_senal_aplica(self):
+        self.assertTrue(self.face.set_state("thinking", "pensando", unless_signal=True))
+        self.assertEqual(self.face.snapshot()["state"], "thinking")
+
+    def test_run_propio_no_se_pisa_al_senalar(self):
+        self.face.set_state("thinking", "pensando", run_id="run-1")
+        self.face.set_signal("r1", "approval")
+        snap = self.face.snapshot()
+        self.assertEqual(snap["run_id"], "run-1")
+        self.assertEqual(snap["state"], "thinking")
+        self.assertEqual(self.face.signal_count(), 1)  # la señal quedó guardada
+
+    def test_la_senal_le_gana_al_calendario(self):
+        from types import SimpleNamespace
+        import time
+        self.face.set_calendar(SimpleNamespace(summary="reunión", start=time.time() + 600))
+        self.face.claim_calendar(time.time() + 900)
+        self.assertEqual(self.face.snapshot()["state"], "upcoming")
+        self.face.set_signal("r1", "approval")
+        snap = self.face.snapshot()
+        self.assertEqual(snap["state"], "waiting")
+        self.assertEqual(snap["phase"], "ask")
+
+    def test_snapshot_no_expone_el_mapa_de_senales(self):
+        self.face.set_signal("r1", "approval")
+        self.assertNotIn("signals", self.face.snapshot())
+
+
 if __name__ == "__main__":
     unittest.main()

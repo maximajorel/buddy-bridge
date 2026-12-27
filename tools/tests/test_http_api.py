@@ -40,10 +40,11 @@ class FakeHermes:
 class ServerCase(unittest.TestCase):
     read_token = "tok-lectura"
     ask_token = "tok-ask"
+    signal_token = ""
 
     def setUp(self):
         self.config = Config(buddy_token=self.read_token, ask_token=self.ask_token,
-                             events_wait_max=0.2)
+                             signal_token=self.signal_token, events_wait_max=0.2)
         self.face = Face(EventLog(16), done_ttl=8.0)
         self.service = BridgeService(self.config, face=self.face, hermes=FakeHermes(),
                                      state_db=FakeDb(), log=lambda *_: None)
@@ -172,6 +173,110 @@ class AskDisabledTest(ServerCase):
         self.assertEqual(code, 403)
 
 
+class SignalTest(ServerCase):
+    signal_token = "tok-senal"
+
+    def _post(self, body, token="tok-senal"):
+        return self.call("/signal", "POST", token=token, body=body)
+
+    def test_sin_token_es_401(self):
+        code, _ = self._post({"event": "request", "request_id": "r1"}, token=None)
+        self.assertEqual(code, 401)
+
+    def test_token_equivocado_es_401(self):
+        code, _ = self._post({"event": "request", "request_id": "r1"}, token="nope")
+        self.assertEqual(code, 401)
+
+    def test_token_de_lectura_no_sirve_para_signal(self):
+        code, _ = self._post({"event": "request", "request_id": "r1"}, token="tok-lectura")
+        self.assertEqual(code, 401)
+
+    def test_token_de_ask_no_sirve_para_signal(self):
+        code, _ = self._post({"event": "request", "request_id": "r1"}, token="tok-ask")
+        self.assertEqual(code, 401)
+
+    def test_token_de_signal_no_sirve_para_leer_ni_para_ask(self):
+        self.assertEqual(self.call("/state", token="tok-senal")[0], 401)
+        code, _ = self.call("/buddy/ask", "POST", token="tok-senal", body={"prompt": "hola"})
+        self.assertEqual(code, 401)
+
+    def test_request_valido_prende_waiting(self):
+        code, body = self._post({"event": "request", "request_id": "r1",
+                                 "kind": "approval", "platform": "telegram"})
+        self.assertEqual(code, 200)
+        self.assertEqual(body, {"ok": True, "active": 1})
+        code, snap = self.call("/state", token="tok-lectura")
+        self.assertEqual(code, 200)
+        self.assertEqual(snap["state"], "waiting")
+        self.assertEqual(snap["phase"], "ask")
+        self.assertEqual(snap["label"], "te necesita por Telegram")
+
+    def test_label_por_kind_y_plataforma(self):
+        self._post({"event": "request", "request_id": "r1",
+                    "kind": "clarify", "platform": "desktop"})
+        _, snap = self.call("/state", token="tok-lectura")
+        self.assertEqual(snap["label"], "te pregunta algo por el escritorio")
+
+    def test_repeticion_no_duplica(self):
+        self._post({"event": "request", "request_id": "r1", "kind": "approval"})
+        code, body = self._post({"event": "request", "request_id": "r1", "kind": "approval"})
+        self.assertEqual(code, 200)
+        self.assertEqual(body["active"], 1)
+
+    def test_dos_ids_dan_contador(self):
+        self._post({"event": "request", "request_id": "r1", "kind": "approval"})
+        code, body = self._post({"event": "request", "request_id": "r2", "kind": "clo"})
+        self.assertEqual(code, 200)
+        self.assertEqual(body["active"], 2)
+        _, snap = self.call("/state", token="tok-lectura")
+        self.assertEqual(snap["label"], "te necesita ×2")
+
+    def test_resolved_limpia(self):
+        self._post({"event": "request", "request_id": "r1", "kind": "approval"})
+        code, body = self._post({"event": "resolved", "request_id": "r1"})
+        self.assertEqual(code, 200)
+        self.assertEqual(body["active"], 0)
+        _, snap = self.call("/state", token="tok-lectura")
+        self.assertEqual(snap["state"], "idle")
+
+    def test_resolved_desconocido_es_200_igual(self):
+        # Tras un reinicio del bridge el plugin puede mandar un resolved de un id
+        # que ya no conoce: se ignora en silencio, no es un error.
+        code, body = self._post({"event": "resolved", "request_id": "fantasma"})
+        self.assertEqual(code, 200)
+        self.assertEqual(body, {"ok": True, "active": 0})
+
+    def test_validaciones_400(self):
+        for body in ({}, {"event": "otro", "request_id": "r1"},
+                     {"event": "request"}, {"event": "request", "request_id": ""},
+                     {"event": "request", "request_id": "x" * 129},
+                     {"event": "request", "request_id": 123}):
+            code, _ = self._post(body)
+            self.assertEqual(code, 400, body)
+
+    def test_body_no_objeto_es_400(self):
+        code, _ = self._post(["no", "es", "objeto"])
+        self.assertEqual(code, 400)
+
+    def test_kind_desconocido_y_platform_larga_se_normalizan(self):
+        code, _ = self._post({"event": "request", "request_id": "r1",
+                              "kind": "APROBACION", "platform": "x" * 40})
+        self.assertEqual(code, 200)
+        _, snap = self.call("/state", token="tok-lectura")
+        self.assertEqual(snap["state"], "waiting")
+        self.assertLessEqual(len(snap["label"]), 40)
+        self.assertNotIn("x" * 16, snap["label"])
+
+
+class SignalDisabledTest(ServerCase):
+    signal_token = ""
+
+    def test_signal_deshabilitado_sin_token(self):
+        code, _ = self.call("/signal", "POST", token="tok-lectura",
+                            body={"event": "request", "request_id": "r1"})
+        self.assertEqual(code, 403)
+
+
 class GuardTest(unittest.TestCase):
     def test_sin_token_de_lectura_abre_state(self):
         guard = AuthGuard(read_token="", ask_token="")
@@ -180,6 +285,24 @@ class GuardTest(unittest.TestCase):
     def test_ask_nunca_abierto_sin_token(self):
         guard = AuthGuard(read_token="", ask_token="")
         self.assertFalse(guard.allows({}, need_ask=True))
+
+    def test_signal_nunca_abierto_sin_token(self):
+        guard = AuthGuard(read_token="abc", ask_token="def")
+        self.assertFalse(guard.allows({}, need="signal"))
+        self.assertFalse(guard.allows({"X-Buddy-Token": "abc"}, need="signal"))
+
+    def test_cada_permiso_con_su_token(self):
+        guard = AuthGuard("lectura", "ask", "senal")
+        self.assertTrue(guard.allows({"X-Buddy-Token": "senal"}, need="signal"))
+        self.assertTrue(guard.allows({"X-Buddy-Token": "ask"}, need="ask"))
+        self.assertTrue(guard.allows({"X-Buddy-Token": "lectura"}))
+        self.assertFalse(guard.allows({"X-Buddy-Token": "senal"}, need="ask"))
+        self.assertFalse(guard.allows({"X-Buddy-Token": "senal"}))
+        self.assertFalse(guard.allows({"X-Buddy-Token": "lectura"}, need="signal"))
+
+    def test_permiso_desconocido_cerrado(self):
+        guard = AuthGuard("lectura", "ask", "senal")
+        self.assertFalse(guard.allows({"X-Buddy-Token": "senal"}, need="inventado"))
 
     def test_bearer_y_header_propio_son_equivalentes(self):
         guard = AuthGuard("abc", "")

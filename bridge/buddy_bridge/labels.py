@@ -44,6 +44,53 @@ FALLBACK_LABEL = "trabajando"
 IDLE_LABEL = "acá estoy"
 GENERIC_TOOL_LABEL = "usando una herramienta"
 
+# ---- Señal "te necesita" (hooks on_human_input_* de Hermes) -----------------
+# Lo único que cruza el cable es el TIPO de espera y la plataforma. El prompt
+# del approval/clarify NUNCA se manda: puede traer un comando con credenciales
+# aunque Hermes lo redacte, y la cara no lo necesita para dibujar.
+SIGNAL_KIND_LABELS = {
+    "approval": "te necesita",
+    "sudo": "te pide la clave",
+    "clarify": "te pregunta algo",
+    "elicitation": "te pregunta algo",
+}
+SIGNAL_KIND_DEFAULT = "te necesita"
+
+# Whitelist de plataformas: lo que no esté acá se ignora (no se inventa un
+# "por telegram_desktop" ni se filtra el valor crudo del gateway).
+SIGNAL_PLATFORM_LABELS = {
+    "telegram": "Telegram",
+    "desktop": "el escritorio",
+    "cli": "la terminal",
+    "whatsapp": "WhatsApp",
+    "discord": "Discord",
+    "slack": "Slack",
+    # La app de Hermes se identifica por sistema operativo, no por "app".
+    "ios": "la app",
+    "android": "la app",
+    "mobile": "la app",
+}
+
+
+def signal_label(kind: str, platform: str = "", count: int = 1) -> str:
+    """Etiqueta de la espera humana: base por kind + plataforma + contador.
+
+    Nunca recorta el contador: si la combinación no entra en LABEL_MAX se cae
+    la plataforma, no el `×N` (saber que hay 2 esperas vale más que el dónde).
+    """
+    base = SIGNAL_KIND_LABELS.get((kind or "").strip().lower(), SIGNAL_KIND_DEFAULT)
+    plat = SIGNAL_PLATFORM_LABELS.get((platform or "").strip().lower(), "")
+    suffix_count = ""
+    try:
+        if int(count) > 1:
+            suffix_count = f" ×{int(count)}"
+    except (TypeError, ValueError):
+        suffix_count = ""
+    with_plat = base + (f" por {plat}" if plat else "") + suffix_count
+    if len(with_plat) > LABEL_MAX and plat:
+        with_plat = base + suffix_count
+    return clip(with_plat)
+
 
 def clip(label: str) -> str:
     """Corta a LABEL_MAX. La placa reserva 40 columnas y no filtra por su cuenta."""

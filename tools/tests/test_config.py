@@ -110,5 +110,65 @@ class LoadTest(unittest.TestCase):
         self.assertEqual(read_env_file(Path(self.tmp.name) / "nope.env"), {})
 
 
+class SignalConfigTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.env = Path(self.tmp.name) / ".env"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_defaults_de_la_senal(self):
+        cfg = Config.load(self.env, environ={})
+        self.assertEqual(cfg.signal_token, "")
+        self.assertFalse(cfg.signal_enabled)
+        self.assertEqual(cfg.signal_ttl, 90.0)
+        self.assertEqual(cfg.signal_refresh, 30.0)
+
+    def test_senal_habilitada_con_token_propio(self):
+        cfg = Config.load(self.env, environ={"BUDDY_TOKEN": "abc", "BUDDY_ASK_TOKEN": "def",
+                                             "BUDDY_SIGNAL_TOKEN": "ghi"})
+        self.assertTrue(cfg.signal_enabled)
+        self.assertEqual(cfg.signal_token, "ghi")
+
+    def test_token_de_senal_igual_al_de_lectura_es_error(self):
+        with self.assertRaises(ConfigError) as ctx:
+            Config.load(self.env, environ={"BUDDY_TOKEN": "abc", "BUDDY_SIGNAL_TOKEN": "abc"})
+        self.assertIn("BUDDY_SIGNAL_TOKEN", str(ctx.exception))
+
+    def test_token_de_senal_igual_al_de_ask_es_error(self):
+        with self.assertRaises(ConfigError) as ctx:
+            Config.load(self.env, environ={"BUDDY_ASK_TOKEN": "abc", "BUDDY_SIGNAL_TOKEN": "abc"})
+        self.assertIn("BUDDY_SIGNAL_TOKEN", str(ctx.exception))
+
+    def test_ttl_muy_corto_es_error(self):
+        with self.assertRaises(ConfigError) as ctx:
+            Config.load(self.env, environ={"BUDDY_SIGNAL_TTL": "5"})
+        self.assertIn("BUDDY_SIGNAL_TTL", str(ctx.exception))
+
+    def test_refresh_mayor_igual_que_ttl_es_error(self):
+        with self.assertRaises(ConfigError) as ctx:
+            Config.load(self.env, environ={"BUDDY_SIGNAL_TTL": "60", "BUDDY_SIGNAL_REFRESH": "60"})
+        self.assertIn("BUDDY_SIGNAL_REFRESH", str(ctx.exception))
+        with self.assertRaises(ConfigError):
+            Config.load(self.env, environ={"BUDDY_SIGNAL_TTL": "60", "BUDDY_SIGNAL_REFRESH": "90"})
+
+    def test_refresh_cero_es_error(self):
+        with self.assertRaises(ConfigError):
+            Config.load(self.env, environ={"BUDDY_SIGNAL_REFRESH": "0"})
+
+    def test_ttl_y_refresh_se_leen_del_archivo(self):
+        self.env.write_text("BUDDY_SIGNAL_TTL=120\nBUDDY_SIGNAL_REFRESH=20\n", encoding="utf-8")
+        cfg = Config.load(self.env, environ={})
+        self.assertEqual(cfg.signal_ttl, 120.0)
+        self.assertEqual(cfg.signal_refresh, 20.0)
+
+    def test_redacted_oculta_el_token_de_senal(self):
+        cfg = Config.load(self.env, environ={"BUDDY_SIGNAL_TOKEN": "tok-senal-0011"})
+        shown = cfg.redacted()
+        self.assertNotIn("tok-senal-0011", str(shown))
+        self.assertEqual(shown["buddy_signal_token"], "<oculto>")
+
+
 if __name__ == "__main__":
     unittest.main()

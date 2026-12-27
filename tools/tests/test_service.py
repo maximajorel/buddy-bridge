@@ -119,5 +119,70 @@ class FollowRunTest(unittest.TestCase):
         self.assertEqual(face.events.pending(0)[1]["state"], "waiting")
 
 
+class SignalPollTest(unittest.TestCase):
+    """El poll respeta la señal humana, incluso si llega en la ventana del chequeo."""
+
+    def test_poll_no_pisa_la_senal(self):
+        service, face = make(DbState(True, "terminal", ""))
+        service.signal_request("r1", "approval", "telegram")
+        service.poll_once()
+        snap = face.snapshot()
+        self.assertEqual(snap["state"], "waiting")
+        self.assertEqual(snap["label"], "te necesita por Telegram")
+
+    def test_senal_activa_no_se_pisa_aunque_la_db_diga_activo(self):
+        service, face = make(DbState(False))
+        service.poll_once()
+        self.assertEqual(face.snapshot()["state"], "idle")
+        service.signal_request("r1", "clarify", "desktop")
+        service.poll_once()
+        self.assertEqual(face.snapshot()["state"], "waiting")
+        self.assertEqual(face.snapshot()["label"], "te pregunta algo por el escritorio")
+
+    def test_al_limpiar_el_poll_vuelve_a_mandar(self):
+        service, face = make(DbState(True, None, "thinking"))
+        service.signal_request("r1", "approval")
+        service.poll_once()
+        self.assertEqual(face.snapshot()["state"], "waiting")
+        self.assertTrue(service.signal_resolved("r1"))
+        service.poll_once()
+        self.assertEqual(face.snapshot()["state"], "thinking")
+
+    def test_carrera_senal_entre_el_chequeo_y_el_set_state(self):
+        # La señal entra JUSTO después de que el poll consultó `signal_active()`
+        # (que miente y dice no). El guard de set_state(unless_signal=True) es el
+        # que salva: no alcanza con el if temprano.
+        class RaceFace(Face):
+            race_done = False
+
+            def signal_active(self, now=None):
+                if not self.race_done:
+                    self.race_done = True
+                    self.set_signal("r-race", "approval")
+                    return False
+                return super().signal_active(now)
+
+        config = Config()
+        face = RaceFace(EventLog(16), done_ttl=8.0)
+        service = BridgeService(config, face=face, hermes=FakeHermes(0),
+                                state_db=FakeDb(DbState(True, "terminal", "")),
+                                log=lambda *_: None)
+        service.poll_once()
+        snap = face.snapshot()
+        self.assertEqual(snap["state"], "waiting")
+        self.assertEqual(snap["label"], "te necesita")
+
+    def test_senal_vencida_deja_que_el_poll_decida(self):
+        # Si el resolved nunca llegó, el TTL la suelta y el poll la baja a idle.
+        import time
+        config = Config()
+        face = Face(EventLog(16), signal_ttl=10.0)
+        service = BridgeService(config, face=face, hermes=FakeHermes(0),
+                                state_db=FakeDb(DbState(False)), log=lambda *_: None)
+        face.set_signal("r1", "approval", now=time.time() - 11)
+        service.poll_once()
+        self.assertEqual(face.snapshot()["state"], "idle")
+
+
 if __name__ == "__main__":
     unittest.main()
